@@ -1,0 +1,6 @@
+{
+  "name": "Storybook Creator AI",
+  "description": "Asisten AI interaktif untuk merancang buku cerita anak dari ide awal hingga naskah lengkap, referensi karakter konsisten, dan prompt ilustrasi siap pakai.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
