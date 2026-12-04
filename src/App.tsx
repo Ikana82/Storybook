@@ -177,7 +177,7 @@ export default function App() {
         };
         setProject(assembledProject);
       } else {
-        const batchSize = 4;
+        const batchSize = 8;
         let currentStart = 1;
         let accumulatedPages: StoryPage[] = [];
 
@@ -285,7 +285,7 @@ export default function App() {
       let accumulatedPages = [...project.pages];
       let latestClosing = project.closingPage;
       let latestBackCover = project.backCover;
-      const batchSize = 4;
+      const batchSize = 8;
 
       while (currentStart <= total) {
         const currentEnd = Math.min(total, currentStart + batchSize - 1);

@@ -2,8 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { createServer as createViteServer } from 'vite';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { MASTER_SYSTEM_INSTRUCTION, buildSpecContextText } from './src/prompts/masterSkill.ts';
 import type {
   StorybookSpec,
@@ -20,6 +19,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const MODEL_NAME = 'gemini-4-hydrogen';
+const FALLBACK_MODEL_NAME = 'gemini-3.1-flash-lite';
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -60,51 +60,156 @@ function getErrorStatus(err: unknown): number {
   return 500;
 }
 
-function isRetryableGeminiError(err: unknown): boolean {
+function extractRetryAfterSeconds(err: unknown): number | null {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const retryInMatch = msg.match(/retry in\s+([\d.]+)s/i);
+  if (retryInMatch) {
+    return Math.ceil(Number(retryInMatch[1]));
+  }
+  const retryDelayMatch = msg.match(/"retryDelay"\s*:\s*"(\d+)s"/i);
+  if (retryDelayMatch) {
+    return Number(retryDelayMatch[1]);
+  }
+  return null;
+}
+
+function isTransientServerError(err: unknown): boolean {
   const status = getErrorStatus(err);
-  return status === 503 || status === 429 || status === 502 || status === 504;
+  return status === 503 || status === 502 || status === 504;
 }
 
 async function generateContentWithRetry(
   ai: GoogleGenAI,
   params: Parameters<GoogleGenAI['models']['generateContent']>[0],
-  maxRetries = 3
+  maxTransientRetries = 2
 ) {
-  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+  const primaryParams: Parameters<GoogleGenAI['models']['generateContent']>[0] = {
+    ...params,
+    config: {
+      ...params.config,
+      ...(params.model === MODEL_NAME
+        ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+        : {}),
+    },
+  };
+
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxTransientRetries; attempt++) {
     try {
-      return await ai.models.generateContent(params);
+      return await ai.models.generateContent(primaryParams);
     } catch (error) {
-      if (attempt === maxRetries || !isRetryableGeminiError(error)) {
+      lastError = error;
+      const status = getErrorStatus(error);
+      // On 429 (per-model RPM quota exceeded), do NOT burn extra failed retries on the same model;
+      // break immediately to try the secondary free-tier model which has a separate RPM bucket.
+      if (status === 429) {
+        break;
+      }
+      if (!isTransientServerError(error)) {
         throw error;
       }
-      await new Promise((resolve) => setTimeout(resolve, attempt * 2000));
+      if (attempt < maxTransientRetries) {
+        await new Promise((resolve) => setTimeout(resolve, attempt * 1500));
+      }
     }
   }
-  throw new Error('Gagal menghubungi layanan Gemini AI.');
+
+  // Fallback to secondary active free-tier model when primary model hits 429 RPM limit or 502/503/504 overload
+  const lastStatus = getErrorStatus(lastError);
+  if (
+    params.model === MODEL_NAME &&
+    (lastStatus === 429 || lastStatus === 503 || lastStatus === 502 || lastStatus === 504)
+  ) {
+    console.warn(
+      `Primary model ${MODEL_NAME} returned ${lastStatus}; falling back to ${FALLBACK_MODEL_NAME}.`
+    );
+    const { thinkingConfig: _ignored, ...restConfig } = primaryParams.config ?? {};
+    const fallbackParams: Parameters<GoogleGenAI['models']['generateContent']>[0] = {
+      ...params,
+      model: FALLBACK_MODEL_NAME,
+      config: restConfig,
+    };
+
+    try {
+      return await ai.models.generateContent(fallbackParams);
+    } catch (fallbackErr) {
+      // Only retry fallback once if it's a brief transient error or short retryDelay
+      const fbStatus = getErrorStatus(fallbackErr);
+      const retrySec = extractRetryAfterSeconds(fallbackErr);
+      if (isTransientServerError(fallbackErr) || (fbStatus === 429 && retrySec !== null && retrySec <= 10)) {
+        const waitMs = Math.min(10000, Math.max(1500, (retrySec ?? 2) * 1000));
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+        return await ai.models.generateContent(fallbackParams);
+      }
+      throw fallbackErr;
+    }
+  }
+
+  throw lastError ?? new Error('Gagal menghubungi layanan Gemini AI.');
 }
 
-function formatApiError(err: unknown, fallbackMessage: string): { status: number; message: string } {
-  const status = getErrorStatus(err);
+interface FormattedApiError {
+  httpStatus: number;
+  upstreamStatus: number;
+  retryable: boolean;
+  retryAfterSeconds?: number;
+  message: string;
+}
+
+function formatApiError(err: unknown, fallbackMessage: string): FormattedApiError {
+  const upstreamStatus = getErrorStatus(err);
   const rawMessage = err instanceof Error ? err.message : fallbackMessage;
-  if (status === 503) {
+
+  // Note: Reverse proxies with proxy_intercept_errors replace 403/502/503/504 with HTML pages
+  // (e.g. "Starting Server..." warmup.html). Map those to proxy-safe HTTP error codes (500/401)
+  // while preserving exact upstreamStatus & retryable metadata in JSON.
+  if (upstreamStatus === 503 || upstreamStatus === 502 || upstreamStatus === 504) {
     return {
-      status: 503,
-      message: 'Layanan AI sedang sibuk sementara (503). Sistem sudah mencoba ulang; silakan klik coba lagi sebentar.',
+      httpStatus: 500,
+      upstreamStatus,
+      retryable: true,
+      message: `Layanan AI sedang sibuk sementara (${upstreamStatus}). Sistem sudah mencoba ulang; silakan klik coba lagi sebentar.`,
     };
   }
-  if (status === 429) {
+  if (upstreamStatus === 429) {
+    const retryAfterSeconds = extractRetryAfterSeconds(err) ?? undefined;
+    const waitHint = retryAfterSeconds
+      ? ` Silakan tunggu sekitar ${retryAfterSeconds} detik lalu coba lagi`
+      : ' Silakan tunggu sejenak lalu coba lagi';
     return {
-      status: 429,
-      message: 'Batas kuota permintaan AI sementara tercapai (429). Mohon tunggu sejenak atau periksa paket API key di Settings > Secrets.',
+      httpStatus: 429,
+      upstreamStatus: 429,
+      retryable: false,
+      retryAfterSeconds,
+      message: `Batas kuota permintaan per menit tercapai (429).${waitHint}, atau pilih API key berbayar di panel Settings > Secrets untuk kuota lebih tinggi.`,
     };
   }
-  if (status === 403 || rawMessage.toLowerCase().includes('api_key_invalid')) {
+  if (upstreamStatus === 403 || rawMessage.toLowerCase().includes('api_key_invalid')) {
     return {
-      status,
-      message: 'API key tidak valid atau belum memiliki izin. Mohon periksa API key Anda di panel Settings > Secrets.',
+      httpStatus: 401,
+      upstreamStatus,
+      retryable: false,
+      message:
+        'API key tidak valid atau belum memiliki izin. Mohon periksa API key Anda di panel Settings > Secrets.',
     };
   }
-  return { status, message: rawMessage || fallbackMessage };
+  return {
+    httpStatus: upstreamStatus === 400 ? 400 : 500,
+    upstreamStatus,
+    retryable: false,
+    message: rawMessage || fallbackMessage,
+  };
+}
+
+function sendApiError(res: express.Response, err: unknown, fallbackMessage: string) {
+  const { httpStatus, upstreamStatus, retryable, retryAfterSeconds, message } = formatApiError(
+    err,
+    fallbackMessage
+  );
+  res
+    .status(httpStatus)
+    .type('application/json; charset=utf-8')
+    .json({ error: message, upstreamStatus, retryable, retryAfterSeconds });
 }
 
 function buildReferenceImagePart(spec: StorybookSpec) {
@@ -232,8 +337,7 @@ INSTRUCTIONS FOR THIS TURN:
       res.json(parsed);
     } catch (err: unknown) {
       console.error('Chat error:', err);
-      const { status, message } = formatApiError(err, 'Terjadi kesalahan pada server AI.');
-      res.status(status).json({ error: message });
+      sendApiError(res, err, 'Terjadi kesalahan pada server AI.');
     }
   });
 
@@ -387,8 +491,7 @@ Create the complete architectural foundation for this children's storybook:
       res.json(data);
     } catch (err: unknown) {
       console.error('Foundation error:', err);
-      const { status, message } = formatApiError(err, 'Gagal membuat fondasi cerita.');
-      res.status(status).json({ error: message });
+      sendApiError(res, err, 'Gagal membuat fondasi cerita.');
     }
   });
 
@@ -548,8 +651,7 @@ ${
       res.json(result);
     } catch (err: unknown) {
       console.error('Pages generation error:', err);
-      const { status, message } = formatApiError(err, 'Gagal membuat halaman cerita.');
-      res.status(status).json({ error: message });
+      sendApiError(res, err, 'Gagal membuat halaman cerita.');
     }
   });
 
@@ -751,10 +853,31 @@ RULES:
       res.json(updated);
     } catch (err: unknown) {
       console.error('Revise error:', err);
-      const { status, message } = formatApiError(err, 'Gagal merevisi bagian cerita.');
-      res.status(status).json({ error: message });
+      sendApiError(res, err, 'Gagal merevisi bagian cerita.');
     }
   });
+
+  // Ensure /api/* routes always respond with JSON rather than falling through to SPA HTML
+  app.use('/api', (_req, res) => {
+    res.status(404).type('application/json; charset=utf-8').json({
+      error: 'Endpoint API tidak ditemukan.',
+    });
+  });
+
+  app.use(
+    (
+      err: unknown,
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (req.path.startsWith('/api')) {
+        sendApiError(res, err, 'Terjadi kesalahan saat memproses permintaan API.');
+        return;
+      }
+      return next(err);
+    }
+  );
 
   if (process.env.NODE_ENV === 'production') {
     const distPath = path.resolve(__dirname, 'dist');
@@ -763,11 +886,21 @@ RULES:
       res.sendFile(path.join(distPath, 'index.html'));
     });
   } else {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
+    // Initialize Vite asynchronously so /api/* routes and port 3000 are reachable immediately on boot
+    const viteReady = import('vite').then(({ createServer: createViteServer }) =>
+      createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      })
+    );
+    app.use(async (req, res, next) => {
+      try {
+        const vite = await viteReady;
+        vite.middlewares(req, res, next);
+      } catch (err) {
+        next(err);
+      }
     });
-    app.use(vite.middlewares);
   }
 
   const PORT = Number(process.env.PORT) || 3000;
